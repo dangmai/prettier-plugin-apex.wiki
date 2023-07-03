@@ -1,0 +1,3 @@
+- Upgrade NodeJS.
+- Add `plugins` to Prettier configs.
+- Add `plugin` to CLI.
