@@ -1,3 +1,4 @@
 - Upgrade NodeJS.
+- Upgrade Prettier to `v3`.
 - Add `plugins` to Prettier configs.
 - Add `plugin` to CLI.
