@@ -20,3 +20,5 @@ One notable difference for Prettier Apex v2 is that we are dropping support for 
 ```bash
 prettier --plugin=prettier-plugin-apex ...
 ```
+
+- If you are using VSCode, restart VSCode (otherwise the new versions won't be picked up).
