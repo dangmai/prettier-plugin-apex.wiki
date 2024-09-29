@@ -1,0 +1,57 @@
+This page layouts my research about compiling `jorje` to WASM or Javascript to enable better performance for Prettier Apex.
+
+For a lot of these methods, I use a simplied `DirectApex.cls` next to `Apex.cls` with fewer integration, so that I can rule out all unnecessary dependencies.
+
+```java
+package net.dangmai.serializer;
+
+import apex.jorje.data.Locations;
+import apex.jorje.semantic.compiler.SourceFile;
+import apex.jorje.semantic.compiler.parser.ParserEngine;
+import apex.jorje.semantic.compiler.parser.ParserOutput;
+import java.io.IOException;
+
+public class DirectApex {
+
+  public static void getAST(Boolean anonymous) throws IOException {
+    String sourceCode = "public class Test { }";
+    SourceFile sourceFile = SourceFile.builder().setBody(sourceCode).build();
+    ParserEngine engine;
+    if (anonymous) {
+      engine = ParserEngine.get(ParserEngine.Type.ANONYMOUS);
+    } else {
+      engine = ParserEngine.get(ParserEngine.Type.NAMED);
+    }
+    Locations.useIndexFactory(); // without this, comments won't be retained correctly
+    ParserOutput output = engine.parse(
+      sourceFile,
+      ParserEngine.HiddenTokenBehavior.COLLECT_COMMENTS
+    );
+  }
+
+  public static void main(String[] args) throws IOException {
+    getAST(false);
+  }
+}
+
+```
+
+# Bytecoder
+
+## Links
+
+- Getting Started: https://mirkosertic.github.io/Bytecoder/chapter-1/page-1-a/
+
+## Steps
+
+```bash
+cd packages/apex-ast-serializer/parser
+wget https://repo.maven.apache.org/maven2/de/mirkosertic/bytecoder/bytecoder-cli/2024-05-10/bytecoder-cli-2024-05-10-executable.jar
+mkdir bytecoder-output
+pnpm nx run --skip-nx-cache apex-ast-serializer:build && java -jar bytecoder-cli-2024-05-10-executable.jar compile js -classpath=./build/classes/java/main,../libs/apex-jorje-lsp.jar,./build/libs/parser-1.0-SNAPSHOT.jar -mainclass=net.dangmai.serializer.DirectApex -builddirectory=./bytecoder-outpu
+```
+
+## Findings
+
+Bytecoder still lacks full coverage of JDK. I run into this issue: `Caused by: java.lang.IllegalStateException: No such method : java/lang/Integer.highestOneBit(I)I`.
+Attempts to patch this method into ByteCoder has not been successful. I've tried to add a custom `TInteger.java` with the missing method into the package `package de.mirkosertic.bytecoder.classlib.java.lang` but it doesn't seem to picked up.
