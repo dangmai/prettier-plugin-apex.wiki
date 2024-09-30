@@ -62,6 +62,10 @@ Attempts to patch this method into ByteCoder has not been successful. I've tried
 
 - Getting Started: https://github.com/google/j2cl/blob/master/docs/getting-started.md
 
+## Findings
+
+- Need actual source code to compile. Idea: we could use [vineflower](https://github.com/Vineflower/vineflower) to decompile jorje to sources, then run it through J2CL.
+
 # GraalVM to WASM
 
 ## Links
