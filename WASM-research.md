@@ -55,3 +55,15 @@ pnpm nx run --skip-nx-cache apex-ast-serializer:build && java -jar bytecoder-cli
 
 Bytecoder still lacks full coverage of JDK. I run into this issue: `Caused by: java.lang.IllegalStateException: No such method : java/lang/Integer.highestOneBit(I)I`.
 Attempts to patch this method into ByteCoder has not been successful. I've tried to add a custom `TInteger.java` with the missing method into the package `package de.mirkosertic.bytecoder.classlib.java.lang` but it doesn't seem to picked up.
+
+# J2CL
+
+## Links
+
+- Getting Started: https://github.com/google/j2cl/blob/master/docs/getting-started.md
+
+# GraalVM to WASM
+
+## Links
+
+- Issue: https://github.com/oracle/graal/issues/3391
