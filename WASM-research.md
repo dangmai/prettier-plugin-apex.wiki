@@ -66,7 +66,9 @@ Attempts to patch this method into ByteCoder has not been successful. I've tried
 
 - Need actual source code to compile. Idea: we could use [vineflower](https://github.com/Vineflower/vineflower) to decompile jorje to sources, then run it through J2CL.
 - After jumping through the hoops of decompiling + setting up Bazel, we are still running into errors with [log](https://github.com/user-attachments/files/17198043/j2cl-errors.log)
-- It looks like J2CL is still missing quite a few standard libraries. I tried removing as much dependencies as possible from jorje JAR file, but there are still a lot of errors left. A package jumped out at me right off the bat: `java.time.*` which is used by `jorje`.
+- It looks like J2CL is still missing quite a few standard libraries. I tried removing as much dependencies as possible from jorje JAR file, but there are still a lot of errors left. Some modules jumped out at me right off the bat: `java.time.*`, `java.text.*` which are used by `jorje`.
+- List of supported modules are here: https://github.com/google/j2cl/tree/master/jre
+
 
 # GraalVM to WASM
 
