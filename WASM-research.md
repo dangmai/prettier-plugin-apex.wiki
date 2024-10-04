@@ -82,3 +82,8 @@ Attempts to patch this method into ByteCoder has not been successful. I've tried
 
 - Getting Started: https://teavm.org/docs/intro/getting-started.html
 - Supported standard libraries: https://teavm.org/jcl-report/recent/jcl.html
+
+## Findings
+
+- After adding a bunch of stubs for classes/interfaces not implemented by TeaVM, I run into this one that I can't fix: [teavm.log](https://github.com/user-attachments/files/17264448/teavm.log) It's basically not letting me patch ClassLoader to support `getPlatformClassLoader` method.
+- It looks like TeaVM can't transpile the full Guava library, which jorje uses. See this issue: https://github.com/konsoletyper/teavm/issues/342
