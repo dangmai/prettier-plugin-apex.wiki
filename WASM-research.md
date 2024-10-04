@@ -75,3 +75,10 @@ Attempts to patch this method into ByteCoder has not been successful. I've tried
 ## Links
 
 - Issue: https://github.com/oracle/graal/issues/3391
+
+# TeaVM
+
+## Links
+
+- Getting Started: https://teavm.org/docs/intro/getting-started.html
+- Supported standard libraries: https://teavm.org/jcl-report/recent/jcl.html
