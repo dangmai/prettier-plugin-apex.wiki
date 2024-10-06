@@ -88,3 +88,4 @@ Attempts to patch this method into ByteCoder has not been successful. I've tried
 
 - After adding a bunch of stubs for classes/interfaces not implemented by TeaVM, I run into this one that I can't fix: [teavm.log](https://github.com/user-attachments/files/17264448/teavm.log) It's basically not letting me patch ClassLoader to support `getPlatformClassLoader` method.
 - It looks like TeaVM can't transpile the full Guava library, which jorje uses. See this issue: https://github.com/konsoletyper/teavm/issues/342
+- Apparently there's no way to add single missing methods to `classlib` based on this answer: https://groups.google.com/g/teavm/c/G2nY5Uv__Bw/m/gmgrl57fAAAJ (`For individual method of a class there's no solution.`)
