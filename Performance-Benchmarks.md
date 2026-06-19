@@ -1,6 +1,6 @@
 Reference performance numbers for Prettier Apex, so we can reason about optimizations against real data instead of guesses, and track them over time. Related: [[WASM research|WASM-research]] (the in-process direction these numbers motivate).
 
-_Last updated: **2026-06-18**_
+_Last updated: **2026-06-19**_
 
 ## How to read this
 
@@ -23,7 +23,9 @@ Numbers come from the performance harness (`packages/prettier-plugin-apex/tests_
 - The Apex numbers below are from a **GitHub-hosted `ubuntu-latest` runner** (shared, noisy). The "Prettier floor" numbers are from a **local dev machine** (faster). **Do not compare absolute ms across the two sections** — different hardware. What *is* robust is the **decomposition within each section** (the ratios), which is hardware-independent.
 - Runner noise shows up as `cv` (coefficient of variation). On the large file, `transport`/`java-serialize` run ~13–15% cv. Treat absolute ms as ±15%, trends as solid.
 
-## Apex formatting — current numbers
+## Apex formatting — XStream baseline (before 2026-06-19)
+
+> This is the **pre-codegen** state (reflection-based XStream serializer). For current numbers see [Codegen serializer + build-time init](#codegen-serializer--graalvm-build-time-init--merged-2026-06-19) below.
 
 Source: benchmark CI [run 27792393172](https://github.com/dangmai/prettier-plugin-apex/actions/runs/27792393172), native mode, `main` @ `52836ba`, Node v24.16.0, `ubuntu-latest`. Median ms.
 
@@ -40,6 +42,31 @@ Source: benchmark CI [run 27792393172](https://github.com/dangmai/prettier-plugi
 - **jorje parsing is cheap** — ~23ms on the large file (and comparable to a native JS parser, see below). Parsing is *not* the problem.
 - **The JS side is already lean** — `deserialize + prepping + printing` ≈ 152ms on the large file, in line with the Prettier floor below.
 - `spawn-ipc` is a steady ~9–11ms regardless of file size (process overhead).
+
+## Codegen serializer + GraalVM build-time init — merged 2026-06-19
+
+[PR #2411](https://github.com/dangmai/prettier-plugin-apex/pull/2411) (merged `bcf5ec3`) replaced reflection-based XStream with a build-time **code-generated, reflection-free serializer** (Jackson streaming backend), and folded in **GraalVM build-time class initialization** for jorje/ANTLR (the approach from [#2405](https://github.com/dangmai/prettier-plugin-apex/pull/2405)). Two Java-side levers:
+
+- **Codegen serializer** → crushes `java-serialize` (no per-spawn XStream construction, no reflection).
+- **Build-time init** (`--initialize-at-build-time` for `apex.jorje.*`, `org.antlr.runtime`, `com.google.common`) → moves parser/jorje class init out of the per-spawn path, cutting `java-parse`.
+
+Source: benchmark CI on the merge, native mode, base `b7671df` (XStream) vs head `fad981d` (merged), Node v24.16.0, `ubuntu-latest`. Median ms.
+
+| fixture | total (before → after) | java-serialize | java-parse | total Δ |
+| --- | --- | --- | --- | --: |
+| ExpressionClass.cls | 99.5 → 23.7 | 64.5 → 1.6 (−97.6%) | 12.1 → 3.4 (−72%) | **−76% (~4.2×)** |
+| Comments.cls | 112.6 → 33.4 | 67.9 → 2.0 (−97.1%) | 12.1 → 3.4 (−72%) | **−70% (~3.4×)** |
+| SOQLClass.cls | 108.3 → 59.9 | 40.4 → 2.0 (−95.1%) | 42.8 → 34.6 (−19%) | **−45% (~1.8×)** |
+| **PerfBenchmarkLarge.cls** | **465.7 → 213.9** | **265.1 → 27.8 (−89.5%)** | **23.6 → 14.5 (−39%)** | **−54% (~2.2×)** |
+
+`deserialize` / `prepping` / `printing` are unchanged (both levers are Java-side). Interning was *not* included — and `deserialize` staying flat re-confirms payload-size tricks don't help the construction-bound JS parse.
+
+### What this says
+
+- **`java-serialize` went from the dominant cost to a rounding error** — ~265 → ~28ms on the large file (−89%), ~1.5–2ms on small files (−97%). The per-spawn XStream-construction cost is *gone*, exactly as the baseline finding predicted.
+- **Build-time init revealed ~9ms of `java-parse` was per-spawn class init, not parsing.** Large `java-parse` 23.6 → 14.5ms (the ~14ms residual is real parsing work — now ≈ oxc's ~17ms native parse); small files drop 12 → 3.4ms (almost all init). SOQL gains least because it's gated by genuinely heavy SOQL parsing (~35ms).
+- **The bottleneck has shifted to the JS-side floor.** On the large file, `printing` (77) + `prepping` (64) now dominate and `transport` is down to 50ms. The 214ms total is within ~45ms of the ~150–170ms theoretical limit — and that last slice (serialize 28 + spawn 8 + deserialize 20) is in-process/WASM territory. As the synthesis predicted: plugin-level levers banked ~2×, the rest needs going in-process.
+- **Bonus:** the GraalVM `RuntimeReflectionRegistrationFeature` was deleted — the reflection registration that was the main WASM/native-image blocker — so this also **de-risks the WASM future** (see [[WASM research|WASM-research]]).
 
 ## The Prettier "floor" (in-process, native parse)
 
@@ -68,7 +95,7 @@ Lining up the decomposition (mindful of the hardware caveat — compare ratios, 
 **Theoretical limit ≈ ~150–170ms** (in-process jorje parse + JS-side work, serialize/IPC/deserialize eliminated) vs **~440ms today → a ~2.6–3× ceiling, all of it in eliminating cross-process serialization.**
 
 How the levers stack against that ceiling:
-- **Codegen serializer** (replace reflection-based XStream): attacks the ~252ms (and its fixed XStream-setup chunk). Stays a plain Prettier plugin, no architecture change. Estimated to bank ~2× of the available ~2.6×.
+- **Codegen serializer** (replace reflection-based XStream): attacks the ~252ms (and its fixed XStream-setup chunk). Stays a plain Prettier plugin, no architecture change. ✅ **Landed 2026-06-19 — measured ~2.2× on the large file (and ~3–4× on small files) with build-time init folded in; see [above](#codegen-serializer--graalvm-build-time-init--merged-2026-06-19).**
 - **Full in-process** (jorje as a shared lib / WASM, or printing inside the binary — see [[WASM research|WASM-research]]): squeezes the last ~0.6×, at a much larger architectural cost. Embedding a JS engine (GraalJS) to print inside the binary is a separate question — see below.
 
 ## GraalJS spike — printing inside the native binary
