@@ -73,6 +73,19 @@ How the levers stack against that ceiling:
 
 ## GraalJS spike — printing inside the native binary
 
-_Open experiment (2026-06-18): can GraalVM's JS engine run Prettier's printer fast enough, in a short-lived/cold invocation, to make "print inside the native binary" viable? Results pending — will be filled in here._
+Could we run the whole Prettier stack *inside* the Java native binary via GraalVM's JS engine, eliminating the cross-process tax? Measured 2026-06-18.
 
-<!-- TODO: GraalJS cold single-run ms / warmup curve / native-image number vs the ~125ms V8 print floor, from the spike. -->
+**Verdict: non-starter, because of cold start.** GraalJS only approaches V8 after hundreds of warmup iterations — but a per-file CLI invocation gets exactly *one* format call, so it lives entirely in the cold regime. Same generated ~3,951-line JS, prettier 3.8.4 standalone, local machine:
+
+| engine / mode | cold first format | warm median | note |
+| --- | --: | --: | --- |
+| **V8 / Node v24** (baseline) | 252 ms | 128 ms | — |
+| GraalJS — JVM + Graal JIT (`HotSpotTruffleRuntime`) | **2,184 ms** | 236 ms | converges to ~V8-band only after ~100 iters |
+| GraalJS — **native-image AOT** (`SubstrateTruffleRuntime`) | **~4,800–7,050 ms** | ~300–530 ms | the realistic "print inside the binary" model |
+
+- **Cold native-image is ~30–50× slower than V8; cold JVM-JIT is ~9–16× slower.** There's no warmup budget in a short-lived process to amortize.
+- Native-image is *worse* than the JVM here: AOT strips the HotSpot JIT, so Truffle's runtime must rebuild JS compilation profiles from scratch every process, with no shared code cache.
+- Output was correct in all modes — this is purely a performance verdict.
+- Replacing a ~280 ms IPC tax with a multi-second cold print is a **net loss by ~25×**.
+
+Implication: if the in-process floor is ever pursued, the path is **porting the printer to a native language** (as Biome/oxc did for JS) — *not* embedding a JS engine. (Spike artifacts were in `/tmp/graaljs-spike`; GraalVM 23.0.1, polyglot/js 24.1.2.)
