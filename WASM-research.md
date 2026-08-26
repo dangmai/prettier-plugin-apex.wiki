@@ -72,9 +72,17 @@ Attempts to patch this method into ByteCoder has not been successful. I've tried
 
 # GraalVM to WASM
 
+Now has its own page: [[GraalVM WASM research|GraalVM-WASM-research]].
+
 ## Links
 
 - Issue: https://github.com/oracle/graal/issues/3391
+
+## Findings
+
+- Revisited 2026-08. The backend is called Web Image (`native-image --tool:svm-wasm`), and it is much newer than the 2021 issue suggests: it has appeared in exactly one release note, 25.1 on 2026-06-30.
+- It compiles the full parser including jorje with zero reachability config, and produces a byte-identical AST. None of the blockers from the approaches above apply, because Web Image consumes bytecode and reuses the Native Image closed-world machinery.
+- Not shippable yet, but for different reasons: Oracle GraalVM only, `System.in` is unimplemented, and startup costs ~450 ms of WasmGC image-heap construction. See the dedicated page for numbers and workarounds.
 
 # TeaVM
 
