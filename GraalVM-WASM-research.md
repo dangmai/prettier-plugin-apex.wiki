@@ -86,22 +86,91 @@ All numbers on a Ryzen 7 5700X, Node 24.19.0, Oracle GraalVM 25.0.4.
 
 ## Steady state
 
-Parsing `PerfBenchmarkLarge.cls` (126,662 bytes), median of 200:
+These numbers went through two bad measurements before being reconciled, so what
+follows is the settled version. See "How the first two runs went wrong" below if you
+want the details, because the failure modes are worth not repeating.
 
-| | first parse | median | peak RSS |
+Steady-state per-file real parse plus serialize, measured in-process with no JS
+boundary crossing, identical Java benchmark loop compiled three ways, min of 9 timed
+passes after warm-up:
+
+| input | JVM | native | wasm |
 |---|---|---|---|
-| native binary | 28.4 ms | 10.8 ms | 158 MB |
-| wasm on Node 24 | 232.9 ms | 19.5 ms | 554 MB |
-| JVM HotSpot | 255.6 ms | 16.0 ms | n/a |
+| 176-file corpus (227 KB) | 32.1 ms | 48.0 ms | 65.2 ms |
+| `PerfBenchmarkLarge.cls` (126 KB) | 21.8 ms | 28.7 ms | 49.4 ms |
 
-About 1.8x the native binary, and it does not converge further after 200 iterations.
-HotSpot reaches native parity, V8 plateaus.
+**wasm is 2.0 to 2.5x slower than a warm JVM and 1.4 to 1.7x slower than the native
+binary. It is never at parity.** Min-of-9 is stable to about +/-5-10%. Medians are
+not usable here: GC pauses inflate them by 7% (wasm, large input) up to 137%
+(native, large input).
 
-This number is currently disputed, see Open questions. A later run over 178 small
-fixtures put the wasm parse at 55 ms against an estimated 76 ms for the JVM, which
-would make it parity or better. The two measurements used different workloads and
-the JVM side of the second was estimated rather than measured, so treat the 1.8x as
-provisional until reconciled.
+Two things fall out of this that matter beyond the wasm question:
+
+- A warm JVM beats our own native binary, substantially (21.8 vs 28.7 ms on the large
+  file, 32.1 vs 48.0 on the corpus). C2 with runtime profiles wins against AOT once
+  it is warm, and the native binary's SerialGC is the outlier: 4.8 s of pauses over
+  ~212 parses, which is why its median runs 2.1x its min.
+- The shipped `apex-ast-serializer-linux-x64` v2.3.0 binary emits a *different*,
+  larger AST than the current source tree (4,483,744 vs 4,291,809 chars). That is
+  version skew, not a runtime difference, but it means any correctness check against
+  that binary is invalid.
+
+## No WasmGC size penalty
+
+The obvious hypothesis was that WasmGC degrades on allocation-heavy work, so a
+126 KB file building a 4.3 MB AST should be disproportionately bad. It is not.
+Across a 112x size range (inputs built by truncating `PerfBenchmarkLarge.cls` at
+method boundaries):
+
+| src bytes | AST chars | JVM | native | wasm | w/JVM | w/native |
+|---|---|---|---|---|---|---|
+| 1,128 | 33,833 | 0.387 | 0.305 | 0.576 | 1.49 | 1.89 |
+| 4,980 | 164,202 | 0.855 | 1.066 | 1.854 | 2.17 | 1.74 |
+| 20,490 | 689,281 | 3.247 | 4.474 | 7.512 | 2.31 | 1.68 |
+| 61,305 | 2,074,168 | 9.905 | 13.923 | 23.337 | 2.36 | 1.68 |
+| 126,662 | 4,292,040 | 21.568 | 36.355 | 54.448 | 2.52 | 1.50 |
+
+Against the native binary, which shares the same compiler front-end and differs only
+in backend, the penalty is flat at 1.5 to 2.0x with no upward trend. The wasm/JVM
+ratio does climb (1.49 to 2.52), but that is the JVM's JIT pulling ahead with size,
+not wasm degrading: native/JVM goes 0.79 to 1.69 over the same sweep.
+
+GC evidence agrees. wasm allocates about 1.85x the JVM's bytes at every size (ratios
+2.18, 1.52, 1.97, 1.81, 1.87 across the sweep) and spends a comparable share of wall
+time in GC (~10% vs ~9.5%). It is a constant per-byte overhead from wider object
+layout, not a size-dependent collapse.
+
+## Why it is slower
+
+Web Image's pipeline is deliberately reduced: MidTier runs 3 phases against standard
+Graal's ~30, `createLIRSuites()` returns `null` so there is no register allocation,
+and partial escape analysis is off by default. Enabling `-H:+UsePEA` measured as
+noise. Web Image also does not support deoptimization, so speculative optimization is
+off the table in principle, which is most of what C2 does to beat AOT. Independent
+work (Wingo's wastrel, February 2026) puts V8's WasmGC roughly 3x off a purpose-built
+GC.
+
+## How the first two runs went wrong
+
+Recording this because both failure modes are easy to repeat.
+
+**Run 1 measured an under-warmed JVM.** The harness ran 200 iterations with no
+separate warm-up and reported a best-10 average over that same ramp, giving the JVM
+10.7-16.0 ms on the large file. With 200 iterations discarded and then measured, the
+warm JVM does it in 5.80 ms parse-only. The native and wasm figures from that run
+reproduced almost exactly; only the JVM number moved.
+
+**Run 2 compared against an estimate, and measured different work.** Two separate
+errors compounding:
+
+- The JVM baseline was estimated by subtracting 178 x a 1.774 ms HTTP round-trip
+  floor from a ~420 ms corpus pass. That removes 85% of the measurement, and it
+  treats the HTTP overhead as constant when it is size-proportional (Jetty and Jersey
+  deserialize the request and write an AST body up to 415 KB, none of which a 15-byte
+  probe captures). The measured in-process JVM figure for that exact workload is
+  22.07 ms, against the ~76 ms estimate, so the estimate was 3.3x too high.
+- More importantly, the two harnesses were not measuring the same thing. See the next
+  section.
 
 This gap is not closing soon. Web Image's pipeline is deliberately reduced: MidTier
 runs 3 phases against standard Graal's ~30, `createLIRSuites()` returns `null` so
@@ -216,17 +285,29 @@ instance can serve unlimited parses for the life of the process, which covers bo
 the IDE case (a long-lived editor process) and the CI case (one `prettier --check`
 run over many files).
 
-## jorje's own caches contribute nothing
+## jorje's caches do hit, and that wrecked one benchmark
 
-Worth ruling out explicitly, since it looks like the obvious lever. Parse file A
-five times, then a never-seen file B of the same size, then A again:
+`ParserEngine` holds two guava `LoadingCache`s (`maximumSize(1000)`,
+`expireAfterAccess(1, MINUTES)`) keyed on the source body. They hit, and hard: with
+the cache warm, parse-only on the 126 KB file takes **0.004 ms** on the JVM and
+**0.001 ms** on wasm.
 
-```
-A0=61.8 A1=60.7 A2=60.6 A3=61.1 A4=63.3 | B0=60.5 B1=60.5 ... | A=60.2 60.2 61.4
-```
+This is what broke run 2. Run 1's harness appended `"\n// iter " + i` on every
+iteration, defeating the cache, so it measured parsing. Run 2 replayed the same 178
+fixture strings, so every call after the first was a cache hit plus serialization.
+The two runs were measuring different work, which is the larger half of why they
+disagreed.
 
-Zero drop on repeat. `DATABASE_TREE_CACHE` and `FILE_BASED_TREE_CACHE` are not
-keyed on the source string and never hit on this path.
+An earlier probe (parse A five times, then unseen B, then A again) showed no drop on
+repeat and was read as "the cache never hits". That reading was wrong. The probe
+timed the full path including marshalling at ~60 ms per file, which swamps a
+sub-millisecond parse saving entirely.
+
+**For our workload the cache is still not a lever**, but for a different reason than
+first thought: Prettier hands the parser a distinct file every time, so in production
+the hit rate is zero. That makes the cache-defeated numbers the correct model for
+real use, and it means any future benchmark here must defeat the cache deliberately
+or it is measuring serialization only.
 
 ## What actually warms up
 
@@ -322,10 +403,15 @@ fixtures:
 full: 737.5 ms    lenOnly: 55.2 ms    marshalling: 682.3 ms (92.5%)
 ```
 
-Parsing and Jackson-serializing all 178 files inside wasm takes 55 ms. The other
-92.5% is `JSString.of()` pushing 5 MB of UTF-16 across the boundary at about
+`JSString.of()` pushing 5 MB of UTF-16 across the boundary costs 682 ms, at about
 7.4 MB/s. Per-file time correlates with AST output bytes at r = 0.9997, against
 0.983 for source bytes.
+
+Note the 55.2 ms figure had jorje's parse cache warm (see above), so it is really
+cache-hit plus serialize. Substituting the honest cache-defeated number for the same
+corpus, 65.2 ms, the marshalling share is 91% rather than 92.5%. **The conclusion
+survives the correction unchanged: the boundary is roughly an order of magnitude more
+expensive than the parsing.**
 
 The parser was never the problem. The boundary is.
 
@@ -496,19 +582,10 @@ Two things worth doing regardless of any of this:
 
 # Open questions
 
-- Unresolved: is wasm 1.8x slower than a warm JVM, or at parity? Experiment A (one
-  126 KB file, 200 iterations, measured in-process) says wasm 19.5 ms against JVM
-  16.0 ms and native 10.8 ms, with fully-warm HotSpot reaching native parity at
-  10.7 ms. Experiment B (178 fixtures averaging 1.45 KB, marshalling excluded) says
-  wasm 55 ms against an estimated 76 ms for the JVM. Candidate explanations, in
-  order of suspicion: (1) B's JVM figure subtracts 178 x a 1.774 ms HTTP floor from
-  a ~420 ms total, so it removes 78% of the measurement and amplifies any floor
-  error 178x; (2) genuine file-size dependence, since a 126 KB file building a
-  4.3 MB AST is allocation-heavy in exactly the way WasmGC is weakest while 1.45 KB
-  files are dominated by fixed per-parse costs; (3) different JVM warm-up states;
-  (4) the two harnesses measured subtly different work. The decisive test is running
-  both harnesses on both inputs, plus measuring the JVM in-process instead of by
-  subtraction.
+- Resolved, kept as a note: an earlier version of this page reported wasm at parity
+  with the JVM. That was an artifact of two compounding measurement errors, now
+  corrected above. wasm is 2.0-2.5x a warm JVM and 1.4-1.7x the native binary. The
+  file-size-dependence hypothesis was tested and rejected.
 - Will Oracle expose `-H:Backend=WASM`? Worth asking on
   [#3391](https://github.com/oracle/graal/issues/3391), which is still open with no
   linked PRs.
