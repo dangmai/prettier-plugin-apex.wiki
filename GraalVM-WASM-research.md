@@ -97,6 +97,12 @@ Parsing `PerfBenchmarkLarge.cls` (126,662 bytes), median of 200:
 About 1.8x the native binary, and it does not converge further after 200 iterations.
 HotSpot reaches native parity, V8 plateaus.
 
+This number is currently disputed, see Open questions. A later run over 178 small
+fixtures put the wasm parse at 55 ms against an estimated 76 ms for the JVM, which
+would make it parity or better. The two measurements used different workloads and
+the JVM side of the second was estimated rather than measured, so treat the 1.8x as
+provisional until reconciled.
+
 This gap is not closing soon. Web Image's pipeline is deliberately reduced: MidTier
 runs 3 phases against standard Graal's ~30, `createLIRSuites()` returns `null` so
 there is no register allocation, and partial escape analysis is off by default.
@@ -194,6 +200,90 @@ maintained in lockstep with repo-wide refactors but has had no feature commits,
 `WebImageWasmLMBackend.java` has one commit ever. Getting Oracle to expose
 `-H:Backend=WASM` is the single highest-leverage thing anyone could do here.
 
+One serious catch found later: the LM build silently drops all `@JS` method
+bodies. The `globalThis.__apexParse` export glue is present in the WasmGC build
+and simply absent from the LM one, with no warning, no error, and exit code 0. So
+LM's only input channel is `argv`, and it cannot host a JS-driven service at all.
+LM and the interop/daemon path are currently incompatible, which takes a lot of
+the shine off the 3 ms instantiate.
+
+# Reusing a warm instance
+
+There is no IPC problem to solve here. The module runs inside the Node process, so
+a parse is just a call to an exported function with a string argument. Sockets and
+stdin only matter if we try to make the module behave like a standalone CLI. One
+instance can serve unlimited parses for the life of the process, which covers both
+the IDE case (a long-lived editor process) and the CI case (one `prettier --check`
+run over many files).
+
+## jorje's own caches contribute nothing
+
+Worth ruling out explicitly, since it looks like the obvious lever. Parse file A
+five times, then a never-seen file B of the same size, then A again:
+
+```
+A0=61.8 A1=60.7 A2=60.6 A3=61.1 A4=63.3 | B0=60.5 B1=60.5 ... | A=60.2 60.2 61.4
+```
+
+Zero drop on repeat. `DATABASE_TREE_CACHE` and `FILE_BASED_TREE_CACHE` are not
+keyed on the source string and never hit on this path.
+
+## What actually warms up
+
+Eight passes over the same ordered corpus: 1267 ms, 775, 748, ... 742. About 525 ms
+of one-time excess, roughly 95% of it consumed in the first pass.
+
+It is not JIT tiering. With `--liftoff-only` the warm-up curve keeps the same shape
+(530 ms of excess) and tier-up is worth only ~13% on steady-state throughput.
+`--no-liftoff` is catastrophic: 35 s to TurboFan the 10 MB module and 3.9 GB RSS.
+
+The clean decomposition is to instantiate a second instance from the
+already-compiled `WebAssembly.Module` in the same process, so V8's code cache is
+warm but the Java heap is fresh:
+
+| | compile | instantiate | pass1 | pass2 |
+|---|---|---|---|---|
+| instance 1 | 32.6 | 135.7 | 1282.6 | 804.9 |
+| instance 2 | 0 | 32.2 | 837.0 | 743.5 |
+
+So of ~508 ms of warm-up, about 414 ms (81%) is V8's lazy baseline compilation of
+the 10 MB module, and about 94 ms (19%) is Java-level one-time init (class init,
+the ~13 MB `ApexLexer.DFA23_transition` dedupe, ANTLR DFA, Guava setup).
+Instantiate also drops from 135.7 ms to 32.2 ms once the module is compiled.
+
+## Reuse is correct and bounded
+
+712 parses through one instance in an adversarial order, interleaving a parse-error
+file before every valid file and then sweeping in reverse, with digests compared
+byte-exact against a fresh instance per file: 173/173 identical, no drift, no
+cross-file state leakage.
+
+Memory plateaus. Over 6000 parses (170 MB of AST produced) RSS shows a clear
+sawtooth with GC drops, settling at roughly 480 to 550 MB, with a residual slope of
+0.9 MB per 1000 parses, which is inside sawtooth noise. The JVM server sits at
+325 MB for comparison.
+
+## Wizer does not work
+
+Worth recording as a tried-and-failed idea. [Wizer](https://github.com/bytecodealliance/wizer)
+pre-initializes a wasm module by running an init function and snapshotting linear
+memory into data segments, which should in principle bake a warmed-up parser into
+the LM build. It rejects our module outright, on both v9 and current v11.0.3:
+
+```
+Error: exceptions proposal not enabled (at offset 0x3add)
+```
+
+Reference types were never the constraint. The LM module uses the wasm
+exception-handling proposal, jorje signals parse errors through Java exceptions, and
+GraalVM exposes no way to build without wasm EH. Two further blockers behind that:
+the exported `main` takes 3 params where Wizer needs 0, and the module imports 15
+non-WASI functions including `Date.now`.
+
+Even if it worked it would not be worth much. Per the decomposition above, Wizer can
+only snapshot Java heap state, which is the 94 ms slice. Its theoretical ceiling here
+is under 20% of the warm-up.
+
 # The serialization boundary
 
 This was the largest and least expected finding.
@@ -221,6 +311,23 @@ linear memory in WasmGC modules, so there is no bulk transfer path.
 
 For contrast, `JSON.parse` on the same 4,291,809-char file is 13.26 ms at 308 MB/s.
 V8 was never the bottleneck.
+
+## How much of the total this actually is
+
+Measured by building a second image exporting `parseLen`, which does identical work
+but returns only the string length, so the marshalling is excluded. Over all 178
+fixtures:
+
+```
+full: 737.5 ms    lenOnly: 55.2 ms    marshalling: 682.3 ms (92.5%)
+```
+
+Parsing and Jackson-serializing all 178 files inside wasm takes 55 ms. The other
+92.5% is `JSString.of()` pushing 5 MB of UTF-16 across the boundary at about
+7.4 MB/s. Per-file time correlates with AST output bytes at r = 0.9997, against
+0.983 for source bytes.
+
+The parser was never the problem. The boundary is.
 
 ## Three designs
 
@@ -289,6 +396,36 @@ rewrite.
 7. `-H:-AutoRunVM` is required for the JS-drives-Java pattern, and JS must
    `await GraalVM.run([])` before the exported function exists.
 
+# The daemon shape
+
+If a Node process holds a warm instance and serves parses over a local socket, Node
+does all the I/O and the wasm module needs none. Measured against the repo's JVM
+HTTP server, length-prefixed binary protocol over a unix domain socket:
+
+| | wasm daemon (UDS) | JVM HTTP server |
+|---|---|---|
+| cold start to first response | 494 ms | 1151 ms |
+| median request | 0.59 ms | 2.03 ms |
+| p90 / p99 | 13.6 / 69.2 ms | 2.74 / 5.20 ms |
+| steady corpus pass | 843 ms | ~420 ms |
+| throughput | 208/s | 454/s |
+| RSS | ~500 MB | 325 MB |
+
+Cold start is 2.3x better and median latency 3.4x better, but the tail blows out,
+and that tail is entirely the marshalling on large-AST files. Build-time warm parses
+do not help, they just move the cost before `listen`.
+
+If the boundary were fixed (Java writes UTF-8 into a buffer JS reads as a typed
+array, rather than returning a JS string), the daemon would land at roughly 55 ms
+plus socket overhead per corpus pass, which would be about 2x faster than the JVM
+HTTP server on top of the better cold start. That is an estimate grounded in the
+measured decomposition above, not a measured result.
+
+Note this shape is only needed to bridge separate short-lived Node processes. An IDE
+keeps one long-lived process, and `prettier --check .` is one process over many
+files, so both already get warm reuse from a plain in-process instance. The daemon
+only earns its keep for repeated separate CLI invocations, such as a per-commit hook.
+
 # Where it wins and loses
 
 Measured end to end from inside a running Node process, Node's own startup excluded
@@ -329,6 +466,10 @@ wasm beats a cold-started server for any batch under roughly 5,000 files.
   release.
 - `Thread.start()` is substituted to a silent no-op. Harmless here since jorje spawns
   nothing, but it says something about maturity.
+- SOQL date literals need tzdb, which needs `java.util.zip`, and that fails with
+  `UnsatisfiedLinkError: Can't load library: zip` followed by
+  `NoClassDefFoundError: sun.util.calendar.ZoneInfoFile$Checksum`. Two fixtures
+  affected. This one has no known workaround yet.
 - Stack traces are raw `wasm-function[15242]:0x4ecead` with no symbols.
 
 # Assessment
@@ -355,6 +496,19 @@ Two things worth doing regardless of any of this:
 
 # Open questions
 
+- Unresolved: is wasm 1.8x slower than a warm JVM, or at parity? Experiment A (one
+  126 KB file, 200 iterations, measured in-process) says wasm 19.5 ms against JVM
+  16.0 ms and native 10.8 ms, with fully-warm HotSpot reaching native parity at
+  10.7 ms. Experiment B (178 fixtures averaging 1.45 KB, marshalling excluded) says
+  wasm 55 ms against an estimated 76 ms for the JVM. Candidate explanations, in
+  order of suspicion: (1) B's JVM figure subtracts 178 x a 1.774 ms HTTP floor from
+  a ~420 ms total, so it removes 78% of the measurement and amplifies any floor
+  error 178x; (2) genuine file-size dependence, since a 126 KB file building a
+  4.3 MB AST is allocation-heavy in exactly the way WasmGC is weakest while 1.45 KB
+  files are dominated by fixed per-parse costs; (3) different JVM warm-up states;
+  (4) the two harnesses measured subtly different work. The decisive test is running
+  both harnesses on both inputs, plus measuring the JVM in-process instead of by
+  subtraction.
 - Will Oracle expose `-H:Backend=WASM`? Worth asking on
   [#3391](https://github.com/oracle/graal/issues/3391), which is still open with no
   linked PRs.
